@@ -1,4 +1,5 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends, HTTPException
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
@@ -8,7 +9,7 @@ from uuid import uuid4
 
 from database import db, check_database_connection
 from ai_service import generate_reply, MODEL_NAME
-from security import hash_password
+from security import hash_password, verify_password, create_access_token, decode_access_token
 
 
 # Initialize ORBIT API
@@ -39,6 +40,73 @@ users_collection = db["users"]
 conversations_collection = db["conversations"]
 messages_collection = db["messages"]
 
+# JWT Authentication
+security_scheme = HTTPBearer(auto_error=False)
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(security_scheme)
+):
+    # Check whether Authorization token exists
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required.",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
+
+    # Decode and verify JWT token
+    payload = decode_access_token(credentials.credentials)
+
+    if not payload:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired access token.",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
+
+    try:
+        # Find the authenticated user
+        user = users_collection.find_one(
+            {"user_id": payload["sub"]},
+            {"_id": 0, "password_hash": 0}
+        )
+
+        if not user:
+            raise HTTPException(
+                status_code=401,
+                detail="User account not found."
+            )
+
+        return user
+
+    except PyMongoError as error:
+        print(f"Authentication database error: {error}")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to verify authentication."
+        )
+
+# User login validation
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value):
+        value = value.strip().lower()
+
+        if "@" not in value:
+            raise ValueError("Invalid email address.")
+
+        local, separator, domain = value.partition("@")
+
+        if not local or not domain or "." not in domain:
+            raise ValueError("Invalid email address.")
+
+        return value
 
 # User registration validation
 class RegisterRequest(BaseModel):
@@ -132,6 +200,51 @@ def register_user(request: RegisterRequest):
             }
         )
 
+# User login endpoint
+@app.post("/api/auth/login")
+def login_user(request: LoginRequest):
+
+    email = request.email.strip().lower()
+
+    try:
+        # Find user by email
+        user = users_collection.find_one({"email": email})
+
+        # Verify email and password
+        if not user or not verify_password(
+            request.password,
+            user["password_hash"]
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid email or password."
+            )
+
+        # Generate JWT access token
+        access_token = create_access_token(user["user_id"])
+
+        return {
+            "status": "success",
+            "message": "Login successful.",
+            "access_token": access_token,
+            "token_type": "bearer",
+            "user": {
+                "user_id": user["user_id"],
+                "name": user["name"],
+                "email": user["email"]
+            }
+        }
+
+    except HTTPException:
+        raise
+
+    except PyMongoError as error:
+        print(f"User login database error: {error}")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to login. Please try again."
+        )
 
 # Root endpoint
 @app.get("/")
@@ -176,19 +289,32 @@ def database_health():
             }
         )
 
-
-# Retrieve conversation history
+# Retrieve authenticated user's conversation history
 @app.get("/api/conversations/{conversation_id}")
-def get_conversation(conversation_id: str):
-
+def get_conversation(
+    conversation_id: str,
+    current_user: dict = Depends(get_current_user)
+):
     try:
         conversation = conversations_collection.find_one(
-            {"conversation_id": conversation_id},
+            {
+                "conversation_id": conversation_id,
+                "user_id": current_user["user_id"]
+            },
             {"_id": 0}
         )
 
+        if not conversation:
+            raise HTTPException(
+                status_code=404,
+                detail="Conversation not found."
+            )
+
         message_documents = messages_collection.find(
-            {"conversation_id": conversation_id},
+            {
+                "conversation_id": conversation_id,
+                "user_id": current_user["user_id"]
+            },
             {
                 "_id": 0,
                 "message_id": 1,
@@ -198,10 +324,8 @@ def get_conversation(conversation_id: str):
             }
         ).sort("created_at", 1)
 
-        messages = []
-
-        for item in message_documents:
-            messages.append({
+        messages = [
+            {
                 "id": item.get("message_id"),
                 "role": item.get("role"),
                 "content": item.get("content"),
@@ -210,7 +334,9 @@ def get_conversation(conversation_id: str):
                     if item.get("created_at")
                     else None
                 )
-            })
+            }
+            for item in message_documents
+        ]
 
         return {
             "status": "success",
@@ -219,31 +345,140 @@ def get_conversation(conversation_id: str):
             "messages": messages
         }
 
+    except HTTPException:
+        raise
+
     except PyMongoError as error:
         print(f"Conversation retrieval error: {error}")
-
-        return JSONResponse(
+        raise HTTPException(
             status_code=503,
-            content={
-                "status": "error",
-                "message": "Unable to retrieve conversation history."
-            }
+            detail="Unable to retrieve conversation history."
         )
 
-
-# ORBIT AI Chat endpoint
+# ORBIT authenticated AI Chat endpoint
 @app.post("/api/chat")
-def chat(request: ChatRequest):
-
+def chat(
+    request: ChatRequest,
+    current_user: dict = Depends(get_current_user)
+):
     message = request.message.strip()
 
     if not message:
-        return JSONResponse(
+        raise HTTPException(
             status_code=422,
-            content={
-                "status": "error",
-                "message": "Message cannot be empty."
+            detail="Message cannot be empty."
+        )
+
+    conversation_id = (
+        str(request.conversation_id).strip()
+        if request.conversation_id is not None
+        else str(uuid4())
+    )
+
+    if not conversation_id or len(conversation_id) > 100:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid conversation ID."
+        )
+
+    user_id = current_user["user_id"]
+
+    try:
+        conversation = conversations_collection.find_one(
+            {
+                "conversation_id": conversation_id,
+                "user_id": user_id
             }
+        )
+
+        if request.conversation_id is not None and not conversation:
+            raise HTTPException(
+                status_code=404,
+                detail="Conversation not found."
+            )
+
+        previous_messages = list(
+            messages_collection.find(
+                {
+                    "conversation_id": conversation_id,
+                    "user_id": user_id
+                },
+                {
+                    "_id": 0,
+                    "role": 1,
+                    "content": 1
+                }
+            )
+            .sort("created_at", -1)
+            .limit(20)
+        )
+
+        history = list(reversed(previous_messages))
+
+        reply = generate_reply(message, history)
+
+        current_time = datetime.now(timezone.utc)
+
+        conversations_collection.update_one(
+            {
+                "conversation_id": conversation_id,
+                "user_id": user_id
+            },
+            {
+                "$setOnInsert": {
+                    "conversation_id": conversation_id,
+                    "user_id": user_id,
+                    "title": message[:80],
+                    "created_at": current_time
+                },
+                "$set": {
+                    "updated_at": current_time
+                }
+            },
+            upsert=True
+        )
+
+        messages_collection.insert_many([
+            {
+                "message_id": str(uuid4()),
+                "conversation_id": conversation_id,
+                "user_id": user_id,
+                "role": "user",
+                "content": message,
+                "created_at": current_time
+            },
+            {
+                "message_id": str(uuid4()),
+                "conversation_id": conversation_id,
+                "user_id": user_id,
+                "role": "assistant",
+                "content": reply,
+                "created_at": current_time + timedelta(microseconds=1)
+            }
+        ])
+
+        return {
+            "status": "success",
+            "model": MODEL_NAME,
+            "conversation_id": conversation_id,
+            "reply": reply
+        }
+
+    except HTTPException:
+        raise
+
+    except PyMongoError as error:
+        print(f"ORBIT database error: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to save or retrieve conversation data."
+        )
+
+    except Exception as error:
+        print(f"ORBIT AI error: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to get an AI response."
         )
 
     # Temporary backward compatibility:
