@@ -1,3 +1,10 @@
+
+import os
+import secrets
+import hashlib
+import smtplib
+
+from email.message import EmailMessage
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
@@ -39,6 +46,7 @@ app.add_middleware(
 users_collection = db["users"]
 conversations_collection = db["conversations"]
 messages_collection = db["messages"]
+password_reset_collection = db["password_reset_tokens"]
 
 # JWT Authentication
 security_scheme = HTTPBearer(auto_error=False)
@@ -144,6 +152,24 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1)
     conversation_id: str | None = None
 
+class ForgotPasswordRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value):
+        value = value.strip().lower()
+
+        if "@" not in value:
+            raise ValueError("Invalid email address.")
+
+        return value
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(min_length=20, max_length=256)
+    new_password: str = Field(min_length=8, max_length=128)
+
 # User registration endpoint
 @app.post("/api/auth/register", status_code=201)
 def register_user(request: RegisterRequest):
@@ -200,9 +226,49 @@ def register_user(request: RegisterRequest):
             }
         )
 
+def send_password_reset_email(email: str, reset_link: str):
+    smtp_email = os.getenv("SMTP_EMAIL")
+    smtp_password = os.getenv("SMTP_APP_PASSWORD")
+    smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com")
+    smtp_port = int(os.getenv("SMTP_PORT", "587"))
+
+    if not smtp_email or not smtp_password:
+        raise RuntimeError("SMTP configuration is missing.")
+
+    message = EmailMessage()
+    message["Subject"] = "Reset your ORBIT password"
+    message["From"] = smtp_email
+    message["To"] = email
+
+    message.set_content(
+        f"""
+Hello,
+
+We received a request to reset your ORBIT password.
+
+Use the link below to create a new password:
+
+{reset_link}
+
+This link expires in 15 minutes.
+
+If you did not request this, you can ignore this email.
+
+ORBIT Team
+"""
+    )
+
+    with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+        server.starttls()
+        server.login(smtp_email, smtp_password)
+        server.send_message(message)
+
+
 # User login endpoint
 @app.post("/api/auth/login")
 def login_user(request: LoginRequest):
+
+
 
     email = request.email.strip().lower()
 
@@ -244,6 +310,131 @@ def login_user(request: LoginRequest):
         raise HTTPException(
             status_code=503,
             detail="Unable to login. Please try again."
+        )
+
+# Request password reset
+@app.post("/api/auth/forgot-password")
+def forgot_password(request: ForgotPasswordRequest):
+    email = request.email.strip().lower()
+
+    try:
+        user = users_collection.find_one({"email": email})
+
+        # Return the same response whether the account exists or not.
+        if not user:
+            return {
+                "status": "success",
+                "message": "If an account exists, a password reset link will be sent."
+            }
+
+        # Generate a secure random token.
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+
+        current_time = datetime.now(timezone.utc)
+
+        # Invalidate previous unused reset tokens for this user.
+        password_reset_collection.delete_many({
+            "user_id": user["user_id"]
+        })
+
+        # Store only the hashed token.
+        password_reset_collection.insert_one({
+            "user_id": user["user_id"],
+            "token_hash": token_hash,
+            "expires_at": current_time + timedelta(minutes=15),
+            "created_at": current_time,
+            "used": False
+        })
+
+        frontend_url = os.getenv(
+            "FRONTEND_RESET_URL",
+            "http://localhost:5173/"
+        ).rstrip("/")
+
+        reset_link = (
+            f"{frontend_url}/?reset_token={raw_token}"
+        )
+
+        send_password_reset_email(email, reset_link)
+
+        return {
+            "status": "success",
+            "message": "If an account exists, a password reset link will be sent."
+        }
+
+    except PyMongoError as error:
+        print(f"Password reset database error: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to process password reset request."
+        )
+
+    except Exception as error:
+        print(f"Password reset email error: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to send password reset email. Check email configuration."
+        )
+
+
+# Reset password
+@app.post("/api/auth/reset-password")
+def reset_password(request: ResetPasswordRequest):
+    token_hash = hashlib.sha256(
+        request.token.encode()
+    ).hexdigest()
+
+    current_time = datetime.now(timezone.utc)
+
+    try:
+        reset_record = password_reset_collection.find_one({
+            "token_hash": token_hash,
+            "used": False,
+            "expires_at": {"$gt": current_time}
+        })
+
+        if not reset_record:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid or expired password reset link."
+            )
+
+        new_password_hash = hash_password(request.new_password)
+
+        result = users_collection.update_one(
+            {"user_id": reset_record["user_id"]},
+            {
+                "$set": {
+                    "password_hash": new_password_hash,
+                    "updated_at": current_time
+                }
+            }
+        )
+
+        if result.matched_count == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="User account not found."
+            )
+
+        password_reset_collection.delete_many({
+            "user_id": reset_record["user_id"]
+        })
+
+        return {
+            "status": "success",
+            "message": "Password reset successful. Please log in."
+        }
+
+    except HTTPException:
+        raise
+
+    except PyMongoError as error:
+        print(f"Password update database error: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to reset password. Please try again."
         )
 
 # Root endpoint
